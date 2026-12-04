@@ -107,15 +107,19 @@ function sym(c) {
   return CURRENCIES[c] || c;
 }
 
-// Minor units per currency (JPY 0, USD 2), looked up once each
+// Minor units per currency (JPY 0, USD 2), and Intl formatters looked up once each
 const DIGITS = {};
 const digitsOf = (c) => (DIGITS[c] ??= new Intl.NumberFormat('en', { style: 'currency', currency: c }).resolvedOptions().maximumFractionDigits);
+const NUM_FMT = {};
+const numFmtOf = (d) => (NUM_FMT[d] ??= new Intl.NumberFormat(undefined, { minimumFractionDigits: d, maximumFractionDigits: d }));
+const DATE_FMT = {};
+const dateFmtOf = (withDay) => (DATE_FMT[withDay ? 1 : 0] ??= new Intl.DateTimeFormat(undefined, withDay ? { day: 'numeric', month: 'short', weekday: 'short' } : { day: 'numeric', month: 'short' }));
 
 /** Whole amounts stay compact; 9.99 keeps its cents so it matches the statement */
 function fmt(cost, currency) {
   const n = Number(cost);
   const digits = Number.isInteger(n) ? 0 : digitsOf(currency);
-  return sym(currency) + n.toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  return sym(currency) + numFmtOf(digits).format(n);
 }
 
 function fmtCycle(cycle) {
@@ -159,20 +163,35 @@ function addDaysISO(days, months = 0) {
   return isoOf(d);
 }
 
-function daysUntil(dateStr) {
+function dayContext() {
+  const now = new Date();
+  const y = now.getFullYear(), m = now.getMonth();
+  const nextM = (m + 1) % 12;
+  const nextY = m === 11 ? y + 1 : y;
+  return {
+    todayUTC: Date.UTC(y, m, now.getDate()),
+    thisY: y,
+    thisM: m + 1,
+    nextY,
+    nextM: nextM + 1,
+  };
+}
+
+function daysUntil(dateStr, ctx) {
   const p = parseISO(dateStr);
   if (!p) return Infinity;
-  const now = new Date();
-  const todayUTC = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+  let todayUTC = ctx?.todayUTC;
+  if (todayUTC === undefined) {
+    const now = new Date();
+    todayUTC = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+  }
   return Math.round((Date.UTC(p[0], p[1] - 1, p[2]) - todayUTC) / 86400000);
 }
 
 function shortDate(dateStr, withDay = false) {
   const p = parseISO(dateStr);
   if (!p) return '—';
-  const opts = { day: 'numeric', month: 'short' };
-  if (withDay) opts.weekday = 'short';
-  return new Date(p[0], p[1] - 1, p[2]).toLocaleDateString(undefined, opts);
+  return dateFmtOf(withDay).format(new Date(p[0], p[1] - 1, p[2]));
 }
 
 function whenLabel(days) {
@@ -191,18 +210,22 @@ function advanceDate(dateStr, cycle) {
   return isoOf(date);
 }
 
-function isThisMonth(dateStr) {
+function isThisMonth(dateStr, ctx) {
   const p = parseISO(dateStr);
+  if (!p) return false;
+  if (ctx) return p[0] === ctx.thisY && p[1] === ctx.thisM;
   const now = new Date();
-  return !!p && p[0] === now.getFullYear() && p[1] === now.getMonth() + 1;
+  return p[0] === now.getFullYear() && p[1] === now.getMonth() + 1;
 }
 
-function isNextMonth(dateStr) {
+function isNextMonth(dateStr, ctx) {
   const p = parseISO(dateStr);
+  if (!p) return false;
+  if (ctx) return p[0] === ctx.nextY && p[1] === ctx.nextM;
   const next = new Date();
   next.setDate(1);
   next.setMonth(next.getMonth() + 1);
-  return !!p && p[0] === next.getFullYear() && p[1] === next.getMonth() + 1;
+  return p[0] === next.getFullYear() && p[1] === next.getMonth() + 1;
 }
 
 function getFaviconUrl(url) {
@@ -250,14 +273,14 @@ function upcoming(subs) {
 }
 
 /** The filter pills' rules, shared by the counts and the list */
-function inFilter(s, id) {
+function inFilter(s, id, ctx) {
   switch (id) {
     case 'week': {
-      const d = daysUntil(chargeDate(s));
+      const d = daysUntil(chargeDate(s), ctx);
       return isLive(s) && !isLifetime(s) && d >= 0 && d <= DUE_WINDOW;
     }
-    case 'this-month': return isLive(s) && isThisMonth(chargeDate(s));
-    case 'next-month': return isLive(s) && isNextMonth(chargeDate(s));
+    case 'this-month': return isLive(s) && isThisMonth(chargeDate(s), ctx);
+    case 'next-month': return isLive(s) && isNextMonth(chargeDate(s), ctx);
     case 'active': return isLive(s) && !isTrial(s) && !isLifetime(s);
     case 'trial': return isLive(s) && isTrial(s);
     case 'lifetime': return isLifetime(s) && !isVoid(s);
@@ -851,27 +874,52 @@ class DashboardView extends ItemView {
       o.selected = this.data.sortBy === v;
     });
 
+    const ctx = dayContext();
+    const daysCache = new Map();
+    const searchCache = new Map();
+    const stubCache = new Map();
+    const daysOf = (s) => {
+      let d = daysCache.get(s);
+      if (d === undefined) {
+        d = daysUntil(chargeDate(s), ctx);
+        daysCache.set(s, d);
+      }
+      return d;
+    };
+
     const pills = h('div', { cls: 'st-pills' }, sec);
     const labels = {
       all: 'All', week: 'Next 7 days', 'this-month': 'This month', 'next-month': 'Next month',
       active: 'Active', trial: 'Trial', lifetime: 'Lifetime', void: 'Void & held',
     };
-    Object.keys(labels).forEach((id) => {
-      const count = subs.filter((s) => inFilter(s, id)).length;
+    const filterIds = Object.keys(labels);
+    const counts = Object.fromEntries(filterIds.map((id) => [id, 0]));
+    subs.forEach((s) => {
+      for (let i = 0; i < filterIds.length; i++) {
+        if (inFilter(s, filterIds[i], ctx)) counts[filterIds[i]]++;
+      }
+    });
+
+    const pillBtns = [];
+    const grid = h('div', { cls: 'st-stubs' }, sec);
+    const fill = () => this.renderStubs(grid, subs, ctx, daysOf, searchCache, stubCache);
+
+    filterIds.forEach((id) => {
+      const count = counts[id];
       if (id !== 'all' && id !== this.activeFilter && !count) return;
       const p = h('button', { cls: 'st-pill' }, pills);
       p.dataset.focus = 'pill-' + id;
       p.setAttribute('aria-pressed', String(this.activeFilter === id));
       h('span', { text: labels[id] }, p);
       h('span', { cls: 'st-pill-count', text: String(count) }, p);
+      pillBtns.push([id, p]);
       p.addEventListener('click', () => {
         this.activeFilter = id;
-        this.render();
+        pillBtns.forEach(([pid, btn]) => btn.setAttribute('aria-pressed', String(pid === id)));
+        fill();
       });
     });
 
-    const grid = h('div', { cls: 'st-stubs' }, sec);
-    const fill = () => this.renderStubs(grid, subs);
     input.addEventListener('input', () => {
       this.searchQuery = input.value.toLowerCase().trim();
       fill();
@@ -925,22 +973,29 @@ class DashboardView extends ItemView {
     }
   }
 
-  matches(s) {
+  matches(s, ctx, searchCache) {
     const q = this.searchQuery;
-    if (q && ![s.name, s.plan, s.notes, s.category, s.paymentType, s.paymentAccount].join(' ').toLowerCase().includes(q)) return false;
-    return inFilter(s, this.activeFilter);
+    if (q) {
+      let blob = searchCache?.get(s);
+      if (blob === undefined) {
+        blob = [s.name, s.plan, s.notes, s.category, s.paymentType, s.paymentAccount].join(' ').toLowerCase();
+        searchCache?.set(s, blob);
+      }
+      if (!blob.includes(q)) return false;
+    }
+    return inFilter(s, this.activeFilter, ctx);
   }
 
   // ── Stubs: every service, stamped by state ──
-  renderStubs(grid, subs) {
+  renderStubs(grid, subs, ctx, daysOf, searchCache, stubCache) {
     grid.empty();
     // Void and held always sink below what still charges
     const rank = (s) => (isVoid(s) ? 3 : isHeld(s) ? 2 : isLifetime(s) ? 1 : 0);
     const by = {
-      date: (a, b) => daysUntil(chargeDate(a)) - daysUntil(chargeDate(b)),
+      date: (a, b) => daysOf(a) - daysOf(b),
       amount: (a, b) => this.inPrimary(b.cost, b.currency) - this.inPrimary(a.cost, a.currency),
     }[this.data.sortBy] || (() => 0);
-    const list = subs.filter((s) => this.matches(s)).sort((a, b) => rank(a) - rank(b) || by(a, b) || a.name.localeCompare(b.name));
+    const list = subs.filter((s) => this.matches(s, ctx, searchCache)).sort((a, b) => rank(a) - rank(b) || by(a, b) || a.name.localeCompare(b.name));
 
     if (!list.length) {
       const e = h('div', { cls: 'st-no-match' }, grid);
@@ -954,8 +1009,13 @@ class DashboardView extends ItemView {
     }
 
     list.forEach((s) => {
+      let b = stubCache?.get(s);
+      if (b) {
+        grid.appendChild(b);
+        return;
+      }
       const st = stampOf(s);
-      const b = h('button', { cls: 'st-stub' + (st ? ' is-' + st.cls : '') + (s.id === this.freshId ? ' is-fresh' : '') }, grid);
+      b = h('button', { cls: 'st-stub' + (st ? ' is-' + st.cls : '') + (s.id === this.freshId ? ' is-fresh' : '') }, grid);
       b.addEventListener('click', () => this.plugin.openEditModal(s));
       b.addEventListener('contextmenu', (e) => {
         e.preventDefault();
@@ -989,6 +1049,7 @@ class DashboardView extends ItemView {
 
       // Void and held overprint the amount; the rest sit beside the subtitle
       if (st) h('span', { cls: 'st-stamp st-stamp-' + st.cls, text: st.text }, isLive(s) ? lineEl : b);
+      stubCache?.set(s, b);
     });
   }
 
