@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here. Versions follow [Semantic Versioning](https://semver.org).
 
+## 1.0.6
+
+- Cache `Intl.NumberFormat` and `Intl.DateTimeFormat` instances instead of re-resolving locale options on every render
+- Compute filter pill counts and date context in a single pass per render
+- Reuse rendered stub DOM nodes and cached search text on search, sort, and filter pill switches without rebuilding the full view
+
 ## 1.0.5
 
 - Changes synced from another device are reloaded instead of being overwritten by the next save
